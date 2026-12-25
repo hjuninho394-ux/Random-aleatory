@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Papo Aleatório</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#000;color:#fff;font-family:system-ui,sans-serif;height:100dvh;overflow:hidden}
+  [hidden]{display:none!important}
+  #home{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center}
+  h1{font-size:28px;margin-bottom:12px}
+  input,button{font:inherit;font-size:17px;border:0;border-radius:12px;padding:14px 18px}
+  input{background:#1c1c1e;color:#fff;width:100%;max-width:300px;text-align:center}
+  button{background:#fff;color:#000;font-weight:600;cursor:pointer}
+  #home button{width:100%;max-width:300px}
+  small{color:#888;font-size:13px}
+  #chat{height:100%;position:relative}
+  #remote{width:100%;height:100%;object-fit:cover}
+  #local{position:absolute;right:12px;top:calc(12px + env(safe-area-inset-top));width:28%;max-width:200px;aspect-ratio:3/4;object-fit:cover;border-radius:12px;transform:scaleX(-1);background:#1c1c1e}
+  #status{position:absolute;left:12px;top:calc(12px + env(safe-area-inset-top));background:#0009;padding:8px 12px;border-radius:10px;font-size:14px;max-width:60%}
+  #bar{position:absolute;left:0;right:0;bottom:0;display:flex;gap:8px;padding:12px 12px calc(12px + env(safe-area-inset-bottom))}
+  #next{flex:1}
+  .dim{background:#2c2c2ecc;color:#fff}
+</style>
+</head>
+<body>
+<form id="home">
+  <h1>Papo Aleatório</h1>
+  <input id="nick" placeholder="Seu apelido" maxlength="20" autocomplete="off" required>
+  <button id="start">Começar</button>
+  <small id="msg">Só para maiores de 18. Ao começar, você confirma isso. Proibido nudez.</small>
+</form>
+
+<div id="chat" hidden>
+  <video id="remote" autoplay playsinline></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="status"></div>
+  <div id="bar">
+    <button id="stop" class="dim">Sair</button>
+    <button id="next">Próximo</button>
+    <button id="report" class="dim">Denunciar</button>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let stream, es, pc, myId, match, iceServers, pending = [], queue = Promise.resolve();
+
+const post = (path, extra = {}) => fetch(path, {
+  method: 'POST', body: JSON.stringify({ id: myId, m: match, ...extra })
+}).catch(() => {});
+
+function hangup() {
+  if (pc) pc.close();
+  pc = null; match = null; pending = [];
+  $('remote').srcObject = null;
+}
+
+async function onMatch({ m, nick, initiator }) {
+  hangup();
+  match = m;
+  $('status').textContent = nick;
+  const conn = pc = new RTCPeerConnection({ iceServers });
+  stream.getTracks().forEach(t => conn.addTrack(t, stream));
+  conn.ontrack = e => $('remote').srcObject = e.streams[0];
+  conn.onicecandidate = e => e.candidate && pc === conn && post('/signal', { data: { candidate: e.candidate } });
+  conn.onconnectionstatechange = () => {
+    if (pc === conn && conn.connectionState === 'failed') post('/next');
+  };
+  if (initiator) {
+    await conn.setLocalDescription(await conn.createOffer());
+    post('/signal', { data: { sdp: conn.localDescription } });
+  }
+}
+
+async function onSignal({ m, data }) {
+  if (!pc || m !== match) return;
+  if (data.sdp) {
+    await pc.setRemoteDescription(data.sdp);
+    if (data.sdp.type === 'offer') {
+      await pc.setLocalDescription(await pc.createAnswer());
+      post('/signal', { data: { sdp: pc.localDescription } });
+    }
+    for (const c of pending.splice(0)) await pc.addIceCandidate(c);
+  } else if (pc.remoteDescription) await pc.addIceCandidate(data.candidate);
+  else pending.push(data.candidate);
+}
+
+function stop(text) {
+  if (es) es.close();
+  hangup();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  $('chat').hidden = true;
+  $('home').hidden = false;
+  if (text) $('msg').textContent = text;
+}
+
+$('home').onsubmit = async e => {
+  e.preventDefault();
+  const nick = $('nick').value.trim();
+  if (!nick) return;
+  $('start').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: true });
+  } catch {
+    $('msg').textContent = 'Libere a câmera e o microfone para entrar.';
+    return;
+  } finally { $('start').disabled = false; }
+  $('local').srcObject = stream;
+  $('home').hidden = true;
+  $('chat').hidden = false;
+  $('status').textContent = 'Conectando...';
+  es = new EventSource('/events?nick=' + encodeURIComponent(nick));
+  // processa os eventos um de cada vez, na ordem em que chegam
+  const on = (name, fn) => es.addEventListener(name, ev => {
+    const d = JSON.parse(ev.data);
+    queue = queue.then(() => fn(d)).catch(console.error);
+  });
+  on('hello', d => { hangup(); myId = d.id; iceServers = d.iceServers; });
+  on('waiting', () => { hangup(); $('status').textContent = 'Procurando alguém...'; });
+  on('match', onMatch);
+  on('signal', onSignal);
+  on('banned', () => stop('Você foi bloqueado por 24h por denúncias.'));
+  on('online', () => {});
+};
+
+$('next').onclick = () => post('/next');
+$('report').onclick = () => post('/report');
+$('stop').onclick = () => stop();
+</script>
+</body>
+</html>
